@@ -2,6 +2,9 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -46,6 +49,14 @@ Flow Request::read_prompt() {
                 if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
                 break;
             }
+    // A template whose turn checkpoint is at the last token also stops at the start of the last turn before the
+    // reply's header.  A client can send a last turn that changes from one request to the next, such as notes it
+    // moves to the end of the chat each time, and the checkpoint at the last token is then no prefix of the next
+    // request.  The history before that turn is the same in the next request, so the next request reuses the
+    // checkpoint at its start.  The turn token is a special token, so no text inside a turn moves this checkpoint.
+    last_turn_at = runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token()
+                       ? last_turn_start(ids, resume, runtime_.o.turn_token, runtime_.o.reply_role_token)
+                       : -1;
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
     // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
@@ -73,7 +84,10 @@ Flow Request::read_prompt() {
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    // the parts in the order of the prompt: the start of the last turn can come before or after a picture's end
+    std::array<int64_t, 5> parts{root_at, media_at, last_turn_at, turn_at, n - 1};
+    std::sort(parts.begin(), parts.end());
+    for (const int64_t to : parts) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

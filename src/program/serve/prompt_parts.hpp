@@ -22,4 +22,19 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// The start of the prompt's last turn before the new reply's header: the turn token that opens it, past `above`; -1 for
+/// none.  The last boundary is the reply's header when its role is `reply_role`, and the one before it is taken then.
+/// `reply_role` -1: no boundary is known as the reply's header, so the last boundary is taken.
+inline int64_t last_turn_start(const std::vector<int64_t>& ids, int64_t above, int64_t turn_token, int64_t reply_role) {
+    if (turn_token < 0) return -1;
+    bool header_seen = false;
+    for (int64_t i = (int64_t) ids.size() - 2; i > above; --i) {
+        if (ids[(size_t) i] != turn_token) continue;
+        const bool reply = reply_role >= 0 && ids[(size_t) i + 1] == reply_role;
+        if (!reply || header_seen) return i;
+        header_seen = true;
+    }
+    return -1;
+}
+
 }  // namespace basalt::program::serve
