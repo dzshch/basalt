@@ -56,26 +56,35 @@ inline int64_t last_turn_start(const std::vector<int64_t>& ids, int64_t above, i
     return -1;
 }
 
-/// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
-/// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.
+/// The checkpoints a batch slot keeps at admission, moved out of `checks`: the ones on the conversation's path, at most
+/// `most` (at least 2): its shortest (the system prompt, which other requests may share) and its longest ones (its next
+/// turn, and the turn boundaries before it).  Includes a checkpoint whose length equals `live.size()`, which is where
+/// `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
+/// The ones between the shortest and the longest are what a client that rewrites its recent turns continues from, as it
+/// would from the solo session's chain: notes it moves to the end of a request (the start of that request's last turn,
+/// last_turn_start, kept until the notes move again), or the thinking of a reply's earlier tool steps it drops once the
+/// next turn comes (the turn checkpoint of the reply's first step).
+/// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.  `out`
+/// gets them shortest first: a chain's root is its first checkpoint (conv_cache::eviction_victim, pool_victim).
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out) {
-    size_t best = checks.size(), root = checks.size();
+                             std::vector<Checkpoint>& out, size_t most = 2) {
+    std::vector<size_t> on;   // the checkpoints on the conversation's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
-        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data())) {
-            if (best == checks.size() || c.ids.size() > checks[best].ids.size()) best = i;
-            if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
-        }
+        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data()))
+            on.push_back(i);
     }
-    if (best == checks.size()) return;
-    if (root != best) out.push_back(std::move(checks[root]));
-    out.push_back(std::move(checks[best]));
-    checks.erase(checks.begin() + (std::ptrdiff_t) std::max(root, best));   // the later one first: the earlier stays put
-    if (root != best) checks.erase(checks.begin() + (std::ptrdiff_t) std::min(root, best));
+    if (on.empty()) return;
+    std::stable_sort(on.begin(), on.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    most = std::max<size_t>(most, 2);
+    std::vector<size_t> take{on.front()};
+    const size_t longest = std::min(on.size() - 1, most - 1);
+    take.insert(take.end(), on.end() - (std::ptrdiff_t) longest, on.end());
+    for (const size_t i : take) out.push_back(std::move(checks[i]));
+    std::sort(take.begin(), take.end());
+    for (auto it = take.rbegin(); it != take.rend(); ++it)   // the later ones first: the earlier stay put
+        checks.erase(checks.begin() + (std::ptrdiff_t) *it);
 }
 
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.

@@ -150,6 +150,56 @@ int run_prompt_parts_test() {
         check(checks.empty(), "a lone kept checkpoint leaves the chain once");
     }
     {
+        // A client that sends its notes again at the end of a request when they change, and leaves them where they are
+        // when they do not.  Tokens: S the system prompt, U1/U2 the user's turns, P1 the notes, A1 a reply, H the reply's
+        // header.  The request after the notes stayed (S U1 P1 A1 U2 H) is admitted with the chain its slot kept and its
+        // own two checkpoints; the next request, the notes changed, drops P1 from where it was (S U1 A1 U2 A2 U3 P2 H).
+        constexpr int32_t S = 10, U1 = 11, P1 = 12, A1 = 13, U2 = 14, A2 = 15, U3 = 16, P2 = 17, H = 18;
+        const std::vector<int32_t> live = {S, U1, P1, A1, U2, H};
+        const std::vector<int32_t> next = {S, U1, A1, U2, A2, U3, P2, H};
+        std::vector<FakeCk> checks = {
+            {{S}, {}},                     // the root
+            {{S, U1}, {}},                 // the earlier request's last turn: the notes P1 start here
+            {{S, U1, P1}, {}},             // the earlier request's turn checkpoint (its reply's header)
+            {{S, U1, P1, A1}, {}},         // this request's last turn: U2 starts here
+            {{S, U1, P1, A1, U2}, {}},     // this request's turn checkpoint
+            {{S, 99}, {}},                 // another conversation: ignored
+        };
+        std::vector<FakeCk> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 6);
+        check(kept.size() == 5 && kept[0].ids.size() == 1 && kept[1].ids.size() == 2 && kept[4].ids.size() == 5,
+              "a chain of --prompt-cache: every checkpoint on the path, shortest first");
+        check(checks.size() == 1 && checks[0].ids == std::vector<int32_t>({S, 99}), "the kept ones leave the chain, the others stay");
+        size_t resume = 0;
+        for (const FakeCk& c : kept)
+            if (c.ids.size() <= next.size() && eq(c.ids.data(), c.ids.size(), next.data())) resume = std::max(resume, c.ids.size());
+        check(resume == 2, "the next request, the notes moved from an earlier turn: it continues from where they started");
+
+        // the same admission as before (two): the start of the notes is gone, and the next request reads from the root
+        checks = {{{S}, {}}, {{S, U1}, {}}, {{S, U1, P1}, {}}, {{S, U1, P1, A1}, {}}, {{S, U1, P1, A1, U2}, {}}};
+        kept.clear();
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        check(kept.size() == 2 && kept[0].ids.size() == 1 && kept[1].ids.size() == 5,
+              "the default of two: the root and the longest only");
+    }
+    {
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<FakeCk> checks;
+        for (size_t len = 8; len >= 1; --len)   // longest first: the kept ones come out shortest first regardless
+            checks.push_back({std::vector<int32_t>(live.begin(), live.begin() + (std::ptrdiff_t) len), {}});
+        std::vector<FakeCk> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 4);
+        check(kept.size() == 4 && kept[0].ids.size() == 1 && kept[1].ids.size() == 6 && kept[2].ids.size() == 7 &&
+                  kept[3].ids.size() == 8,
+              "more on the path than `most`: the root and the longest");
+        check(checks.size() == 4 && checks[0].ids.size() == 5 && checks[3].ids.size() == 2,
+              "the ones past `most` stay in the chain, in order");
+        checks = {{{1, 2}, {}}, {{1, 2, 3}, {}}, {{1, 2, 3, 4}, {}}};
+        kept.clear();
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 1);
+        check(kept.size() == 2 && kept[0].ids.size() == 2 && kept[1].ids.size() == 4, "`most` below two: two, as before");
+    }
+    {
         std::vector<FakeCk> dst = {{{1, 2}, {}}, {{1, 2, 3, 4}, {}}};
         std::vector<FakeCk> src = {{{1, 2}, {}}, {{1, 2, 3, 4}, {7}}, {{1, 2, 3, 4, 5}, {}}};
         basalt::program::serve::merge_slot_checkpoints(src, dst, eq);

@@ -417,7 +417,8 @@ public:
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
-    /// the slot keeps it and its shortest one, as an admission leaves it (select_slot_checkpoints).
+    /// the slot's chain takes it, --prompt-cache checkpoints at most with its shortest one kept, as an admission leaves it
+    /// (select_slot_checkpoints).
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }

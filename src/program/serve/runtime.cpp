@@ -219,14 +219,21 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
-    if (sl.checks.size() > 1) {
-        size_t longest = 0;
-        for (size_t i = 1; i < sl.checks.size(); ++i)
-            if (sl.checks[i].ids.size() > sl.checks[longest].ids.size()) longest = i;
-        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) longest);
-    }
+    // the slot's chain, as the solo session's (keep_check) and as an admission leaves it (select_slot_checkpoints):
+    // the shortest stays (a system prompt other requests may share), the least recently used other one gives way
     sl.checks.push_back(std::move(c));
+    const int64_t most = std::max(2, o.prompt_cache);
+    while ((int64_t) sl.checks.size() > most) {
+        std::vector<uint64_t> stamps;
+        stamps.reserve(sl.checks.size());
+        for (const ConvCheckpoint& k : sl.checks) stamps.push_back(k.used);
+        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), most);
+        if (ckd_inflight(sl.checks[victim].state_a.data())) {
+            ckd_finish();   // a failed save drops its own checkpoint: look again
+            continue;
+        }
+        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) victim);
+    }
     trim_check_pool();
     return true;
 }
