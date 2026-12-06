@@ -5,6 +5,7 @@
 // src/core/pdl.cuh, src/ops/common/host/launch.h.
 #pragma once
 
+#include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,10 +14,12 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <utility>
 
 namespace basalt::kernels::nf {
@@ -26,7 +29,7 @@ enum class Cache { ca, cg };
 /// A failed CUDA call in host launch code: report and stop (the engine's launch paths have no recovery).
 inline void cuda_check(cudaError_t e, const char* what, const char* file, int line) {
     if (e == cudaSuccess) return;
-    std::fprintf(stderr, "basalt nf: %s failed at %s:%d: %s\n", what, file, line, cudaGetErrorString(e));
+    basalt::log::error("basalt", "%s failed at %s:%d: %s", what, file, line, cudaGetErrorString(e));
     std::abort();
 }
 #define NF_CUDA_CHECK(expr) ::basalt::kernels::nf::cuda_check((expr), #expr, __FILE__, __LINE__)
@@ -359,9 +362,18 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        NF_CUDA_CHECK(status);
+        // The attribute belongs to the device's module copy of the kernel: set it once per device.
+        constexpr int kMaxDevices = 16;
+        static std::atomic<bool> done[kMaxDevices];
+        static std::mutex lock;
+        int device = 0;
+        NF_CUDA_CHECK(cudaGetDevice(&device));
+        if (device < 0 || device >= kMaxDevices || !done[device].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> guard(lock);
+            if (device >= 0 && device < kMaxDevices && done[device].load(std::memory_order_relaxed)) return Bytes;
+            NF_CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            if (device >= 0 && device < kMaxDevices) done[device].store(true, std::memory_order_release);
+        }
         return Bytes;
     } else {
         return AlwaysDynamic ? Bytes : 0;
