@@ -236,6 +236,11 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
+    /// Where the conversation's latest answer starts: taken or resumed from by the last request that did not continue
+    /// the conversation as the model left it (a new turn: the client drops the reply's thinking).  The answer's tool
+    /// steps continue it as left and mark each of these as used again, so their own checkpoints leave first, and the
+    /// next turn - which drops the thinking of every step - still finds where the answer started (request_prefill.cpp).
+    bool answer_start = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;

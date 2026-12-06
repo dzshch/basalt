@@ -2,6 +2,9 @@
 // before the reply's header starts (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
+#include "basalt/program/conv_cache.hpp"
+
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
@@ -112,6 +115,8 @@ int run_prompt_parts_test() {
     struct FakeCk {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
+        bool answer_start = false;
+        uint64_t used = 0;
     };
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
@@ -198,6 +203,54 @@ int run_prompt_parts_test() {
         kept.clear();
         basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 1);
         check(kept.size() == 2 && kept[0].ids.size() == 2 && kept[1].ids.size() == 4, "`most` below two: two, as before");
+    }
+    {
+        // more on the path than `most`: the shortest and the longest, then where the latest answer starts, then the rest
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<FakeCk> checks;
+        for (size_t len = 1; len <= 8; ++len)
+            checks.push_back({std::vector<int32_t>(live.begin(), live.begin() + (std::ptrdiff_t) len), {}, len == 3 || len == 4});
+        std::vector<FakeCk> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 5);
+        std::vector<size_t> lens;
+        for (const FakeCk& c : kept) lens.push_back(c.ids.size());
+        check(lens == std::vector<size_t>({1, 3, 4, 7, 8}), "answer_start: kept before the other longest ones, shortest first");
+    }
+    {
+        // An answer of ten tool steps through the request chain (Runtime::keep_check: --prompt-cache 6, the root pinned,
+        // the least recently used leaving).  The request that starts it marks where it started; each step continues the
+        // conversation as left, marks those used again, then takes its own two.  The next turn drops every step's
+        // thinking and continues from where the answer started.
+        const auto run = [&](bool mark) {
+            const int64_t cap = 6;
+            uint64_t clock = 0;
+            std::vector<FakeCk> chain;
+            const auto keep = [&](size_t len, bool answer) {
+                FakeCk c{std::vector<int32_t>(len, 1), {}, answer, ++clock};
+                chain.push_back(std::move(c));
+                while ((int64_t) chain.size() > cap) {
+                    std::vector<uint64_t> stamps;
+                    for (const FakeCk& k : chain) stamps.push_back(k.used);
+                    chain.erase(chain.begin() + (std::ptrdiff_t) basalt::program::conv_cache::eviction_victim(stamps.data(),
+                                                                                                         stamps.size(), cap));
+                }
+            };
+            keep(100, mark);              // the root, the checkpoint the answer's first request continues from
+            keep(200, mark);              // the start of its last turn (the user's message, or notes after it)
+            keep(210, mark);              // the reply's header: the first step's thinking starts past it
+            for (int step = 2; step <= 10; ++step) {
+                if (mark)
+                    for (FakeCk& c : chain)
+                        if (c.answer_start) c.used = ++clock;
+                keep(210 + 50 * (size_t) step, false);       // the tool's result: the start of this step's last turn
+                keep(210 + 50 * (size_t) step + 10, false);  // this step's reply header
+            }
+            bool found = false;
+            for (const FakeCk& c : chain) found = found || c.ids.size() == 210;
+            return found;
+        };
+        check(run(true), "ten tool steps: the next turn still finds where the answer started");
+        check(!run(false), "without answer_start the steps' checkpoints push it out (the miss this prevents)");
     }
     {
         std::vector<FakeCk> dst = {{{1, 2}, {}}, {{1, 2, 3, 4}, {}}};

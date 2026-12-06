@@ -62,8 +62,9 @@ inline int64_t last_turn_start(const std::vector<int64_t>& ids, int64_t above, i
 /// `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
 /// The ones between the shortest and the longest are what a client that rewrites its recent turns continues from, as it
 /// would from the solo session's chain: notes it moves to the end of a request (the start of that request's last turn,
-/// last_turn_start, kept until the notes move again), or the thinking of a reply's earlier tool steps it drops once the
-/// next turn comes (the turn checkpoint of the reply's first step).
+/// last_turn_start), or the thinking of an answer's tool steps it drops once the next turn comes (where the answer
+/// started).  With more on the path than `most`, the shortest and the longest come first, then the ones where the
+/// conversation's latest answer starts (`answer_start`), then the other longest ones.
 /// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.  `out`
 /// gets them shortest first: a chain's root is its first checkpoint (conv_cache::eviction_victim, pool_victim).
 template <class Checkpoint, class IdsEqual>
@@ -76,11 +77,17 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
             on.push_back(i);
     }
     if (on.empty()) return;
-    std::stable_sort(on.begin(), on.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    const auto shorter = [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); };
+    std::stable_sort(on.begin(), on.end(), shorter);
     most = std::max<size_t>(most, 2);
     std::vector<size_t> take{on.front()};
-    const size_t longest = std::min(on.size() - 1, most - 1);
-    take.insert(take.end(), on.end() - (std::ptrdiff_t) longest, on.end());
+    if (on.size() > 1) take.push_back(on.back());   // the shortest and the longest, as always
+    const auto taken = [&](size_t i) { return std::find(take.begin(), take.end(), i) != take.end(); };
+    for (size_t k = on.size() - 1; k-- > 1 && take.size() < most;)   // then where the latest answer starts
+        if (checks[on[k]].answer_start) take.push_back(on[k]);
+    for (size_t k = on.size() - 1; k-- > 1 && take.size() < most;)   // then the other longest ones
+        if (!taken(on[k])) take.push_back(on[k]);
+    std::stable_sort(take.begin(), take.end(), shorter);
     for (const size_t i : take) out.push_back(std::move(checks[i]));
     std::sort(take.begin(), take.end());
     for (auto it = take.rbegin(); it != take.rend(); ++it)   // the later ones first: the earlier stay put

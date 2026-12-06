@@ -99,6 +99,12 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
+    // A request that continues the conversation as the model left it is a step of the same answer (a tool's result
+    // after the call, the step's thinking sent back with it): the checkpoints where the answer started are used again
+    // before this read adds its own, so the least recently used that leave the chain are the steps' (answer_start).
+    if (runtime_.o.prompt_cache > 0 && from_live)
+        for (ConvCheckpoint& c : runtime_.checks)
+            if (c.answer_start) c.used = ++runtime_.check_clock;
     // the parts in the order of the prompt: the start of the last turn can come before or after a picture's end
     std::array<int64_t, 5> parts{root_at, media_at, last_turn_at, turn_at, n - 1};
     std::sort(parts.begin(), parts.end());
@@ -108,6 +114,15 @@ Flow Request::read_prompt() {
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }
+    // A request that does not continue it (a new turn, whose client drops the last answer's thinking, or a step whose
+    // earlier turns the client changed, such as notes moved to the end) starts an answer: the checkpoint it continued
+    // from and the two it took (the start of its last turn and of the reply's header) are where the next turn can
+    // find this answer's start again, however many tool steps the answer takes.
+    if (runtime_.o.prompt_cache > 0 && !from_live)
+        for (ConvCheckpoint& c : runtime_.checks) {
+            const int64_t len = (int64_t) c.ids.size();
+            c.answer_start = len > 0 && (len == resume || len == last_turn_at || len == turn_at);
+        }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
