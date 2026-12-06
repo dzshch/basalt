@@ -75,7 +75,7 @@ struct QsaSegTable {
 };
 
 /// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
-constexpr int kQsaSegMaxRows = 64;
+constexpr int kQsaSegMaxRows = 256;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's
@@ -116,6 +116,8 @@ struct QsaSegCommit {
     const QsaSeg* segs = nullptr;
     const int32_t* pos = nullptr;   ///< segment j's rows t: pos[slot * pos_stride + t] (< 0 skipped)
     int pos_stride = 0;
+    const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions by row: rope_pos[row * rope_stride] (null: no offset)
+    int rope_stride = 0;
     float epsilon = 0.0f;
     int n_layers = 0, n_seg = 0;
 };
