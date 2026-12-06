@@ -46,6 +46,52 @@ bool Request::leave_in_slot() {
     return ok;
 }
 
+// The KV cells a request backed (admit_room, kv_back) stay with its session after it ends.  A slot that keeps its
+// conversation is cached and a running one is active; the pool takes room back from those (pool_idle parks an idle
+// conversation, preempt_for a running one).  A slot that keeps nothing of a request that ended - stopped while its
+// prompt was read, an admission that failed, a request sent back to wait (BWAIT) - is neither, and its cells would
+// stay out of the pool for good: every later prompt that needs them is refused ("the KV pool has no room and no
+// running slot to preempt").  So they go back now, as end_slot gives back a slot's that keeps nothing.
+// The solo session (slot 0) is parked only with a live conversation (pool_idle), so one left without it - a read that
+// stopped or was refused part-way - continues from its chain's deepest checkpoint, as a stopped solo read in a slot does
+// (complete): that is its live conversation, the pool can park it, and the cells past it go back.
+void Request::release_unkept_cells() {
+    if (slot_b > 0) {
+        if ((size_t) slot_b >= runtime_.bs.size()) return;
+        BSlot& sl = runtime_.bs[(size_t) slot_b];
+        if (sl.active || sl.cached) return;
+        sl.ids.clear();
+        sl.imgs.clear();
+        sl.checks.clear();
+        runtime_.slot_session(slot_b).kv_trim(0);
+        basalt::log::info("basalt serve", "KV pool: slot %d keeps nothing of its request; its cells went back to the pool (%s)",
+                          slot_b, runtime_.slot_session(slot_b).kv_pool_line().c_str());
+        return;
+    }
+    if (runtime_.o.prompt_cache <= 0) return;   // no conversation is ever kept: the solo session's cells as they were
+    if (runtime_.live_ok && !runtime_.live.empty()) return;   // the solo session's conversation: an idle one the pool parks
+    if (runtime_.slot0_solo() && !runtime_.bs.empty() && (runtime_.bs[0].active || runtime_.bs[0].cached)) return;
+    runtime_.ckd_finish();   // a checkpoint save of this request may still be landing in the chain
+    const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks);
+    if (c != nullptr && checkpoint_mount(*c)) {
+        runtime_.live = c->ids;
+        runtime_.live_imgs = c->imgs;
+        runtime_.live_ok = true;
+        runtime_.slot_session(0).kv_trim((int64_t) runtime_.live.size());
+        return;
+    }
+    if (c != nullptr) {
+        basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the solo session's prefix is dropped",
+                          runtime_.err.c_str());
+        runtime_.err.clear();
+        runtime_.checks.clear();
+    }
+    runtime_.live.clear();
+    runtime_.live_imgs.clear();
+    runtime_.live_ok = false;
+    runtime_.slot_session(0).kv_trim(0);
+}
+
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
@@ -58,8 +104,10 @@ Flow Request::complete() {
     }
     runtime_.ckd_finish();
     // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
-    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
-    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.  So does
+    // a stopped batch admission's read in its slot (batch_first): the slot keeps its chain, and the same request
+    // sent again continues from the stopped checkpoint instead of reading the conversation again.
+    if (cancelled && (solo_req || batch_first) && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -206,7 +254,8 @@ Flow Request::complete() {
         std::fflush(stdout);
         runtime_.admit_slot = -1;
     }
-    if (solo_req) {   // the conversation stays in the slot it ran in
+    // the conversation stays in the slot it ran in; a stopped admission's too, as far as its read got (rewound above)
+    if (solo_req || (batch_first && cancelled)) {
         slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -223,6 +272,8 @@ Flow Request::complete() {
                 runtime_.err.clear();
                 sb.cached = false;
             }
+            // a stopped read backed the whole prompt: the cells past the checkpoint it stopped at go back to the pool
+            if (sb.cached && cancelled) runtime_.slot_session(slot_b).kv_trim((int64_t) sb.ids.size());
         }
     }
     if (in_slot) {   // the solo session and its bookkeeping again

@@ -16,6 +16,7 @@ Flow Request::execute() {
                 std::fflush(stdout);
                 return Flow::error;
             }
+            release_unkept_cells();
             std::fflush(stdout);
         } else if (flow == Flow::error) {
             std::fflush(stdout);

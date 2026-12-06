@@ -162,6 +162,8 @@ protected:
     Flow read_prompt();
     virtual Flow decode() = 0;
     bool leave_in_slot();
+    /// Once the request has ended: the KV cells that nothing keeps go back to the pool (request_finish.cpp).
+    void release_unkept_cells();
     Flow complete();
     template <class B> Flow decode_loop(B& b);
     virtual bool parse_begin() { return true; }
