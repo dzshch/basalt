@@ -391,6 +391,46 @@ int run_prompt_parts_test() {
         check(root_kept, "slot 0's root outlives any number of turns: merged back first, it stays pinned");
     }
     {
+        // The solo chain through a run of tool calls longer than --prompt-cache (Runtime::keep_check): each request
+        // continues the conversation exactly and adds its turn end.  The next user turn drops the run's reasoning and
+        // resumes at the anchor, where the run began.
+        struct RunCk {
+            std::vector<int32_t> ids;
+            uint64_t used = 0;
+            bool anchor = false;
+            enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
+            Source source = kTurnEnd;
+        };
+        const auto run = [&](bool touch) {
+            const int64_t cap = 6;   // --prompt-cache's default
+            std::vector<RunCk> chain;
+            uint64_t clock = 0;
+            const auto keep = [&](size_t len, RunCk::Source source) {
+                RunCk c;
+                c.ids.assign(len, 1);
+                c.used = ++clock;
+                c.source = source;
+                chain.push_back(std::move(c));
+                while ((int64_t) chain.size() > cap) {
+                    std::vector<uint64_t> stamps;
+                    for (const RunCk& k : chain) stamps.push_back(k.used);
+                    chain.erase(chain.begin() + (std::ptrdiff_t) eviction_victim(stamps.data(), stamps.size(), cap));
+                }
+            };
+            keep(100, RunCk::kRoot);
+            keep(200, RunCk::kTurnEnd);
+            basalt::program::serve::mark_turn_anchor(chain, 200);
+            for (size_t t = 1; t <= 40; ++t) {
+                if (touch) basalt::program::serve::touch_turn_anchor(chain, clock);
+                keep(200 + 10 * t, RunCk::kTurnEnd);
+            }
+            return chain.size() == 6 && chain[0].ids.size() == 100 && chain[1].ids.size() == 200 && chain[1].anchor &&
+                   chain[5].ids.size() == 600;
+        };
+        check(run(true), "forty tool calls later the solo chain still holds the root, the anchor and the latest turn ends");
+        check(!run(false), "without the touch the tool calls' turn ends push the anchor out");
+    }
+    {
         // Slot 0 parked after batch admission: middle checkpoint left behind in solo chain travels into the parked
         // slot image if it is a valid prefix, mismatched/longer checkpoints are dropped, and solo chain is emptied.
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};

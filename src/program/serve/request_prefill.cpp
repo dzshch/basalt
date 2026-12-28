@@ -126,6 +126,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
+    if (!turn_anchor) touch_turn_anchor(runtime_.checks, runtime_.check_clock);
     for (const int64_t to : stops) {
         if (to <= at) continue;
         if (!stride_checkpoint(at)) {

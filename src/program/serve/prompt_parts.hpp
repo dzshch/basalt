@@ -246,6 +246,15 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
     for (Checkpoint& c : checks) c.anchor = (int64_t) c.ids.size() == to && c.source == Checkpoint::kTurnEnd;
 }
 
+/// A request that continues the held conversation exactly uses the chain's anchor again, before it adds its own turn end:
+/// the turn ends of a long run of tool calls are then the least recently used and leave the chain first, and the next user
+/// turn still finds where the run began.
+template <class Checkpoint>
+void touch_turn_anchor(std::vector<Checkpoint>& checks, uint64_t& clock) {
+    for (Checkpoint& c : checks)
+        if (c.anchor) c.used = ++clock;
+}
+
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
 /// turn before it, where the next turn resumes when a side request ran in between), and the anchor (one more), where
