@@ -1,8 +1,8 @@
 // include/basalt/core/draft_cum.hpp - the cumulative draft-length rule.
 //
 // The MTP chain keeps draft j while the estimated chance that drafts 0..j are ALL accepted stays at or above the
-// threshold: the product over i <= j of acc(p_i), where acc maps a draft probability to the observed acceptance rate of drafts in
-// that probability bin.  A middling first draft is cheap to verify and still often right, so it is proposed; a long
+// threshold: the product over i <= j of acc(p_i), where acc maps a draft probability to the acceptance rate the drafter's table
+// (draft_cum_acc) gives that probability bin.  A middling first draft is cheap to verify and still often right, so it is proposed; a long
 // run of merely high probabilities stops once the joint chance decays.  The host (the window size, the draft loop)
 // and the device (the conditional draft graph) evaluate the same products in the same order, so they agree exactly.
 // Only what is proposed changes: acceptance and outputs stay exact.
@@ -10,6 +10,7 @@
 
 #include "basalt/core/diag.hpp"
 
+#include <cfloat>
 #include <cmath>
 
 #if defined(__CUDACC__)
@@ -20,16 +21,31 @@
 
 namespace basalt::core {
 
-/// The acceptance rate of a sampled draft by its probability bin.
-DRAFT_CUM_HD inline float draft_cum_acc(float p) {
-    return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
-         : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+/// The drafter whose bin table the rule reads: the one the pack carries and the engine runs.  Each table is set for its
+/// own drafter, since a deeper window costs each drafter's model a different amount.
+enum class DraftCumTable : int {
+    Mtp,       ///< the MTP chain (draft head + MTP layer, one token a step)
+    Dflash2,   ///< the DFlash2 block drafter
+};
+
+/// The acceptance rate the rule assigns a sampled draft by its probability bin.
+///  - DFlash2: the acceptance measured over 76,100 verified DFlash2 windows (the bin below 0.30 was never observed).
+///  - MTP: the bins the rule was tuned with before the DFlash2 calibration.  The MTP chain on a pack that streams
+///    experts from RAM pays for every extra verified token in expert reads, so the lower values (shorter windows)
+///    give more tokens a second there.
+DRAFT_CUM_HD inline float draft_cum_acc(DraftCumTable t, float p) {
+    if (!(p >= 0.0f)) return 0.12f;
+    if (t == DraftCumTable::Dflash2)
+        return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+             : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+    return p < 0.30f ? 0.12f : p < 0.50f ? 0.26f : p < 0.70f ? 0.43f : p < 0.80f ? 0.51f
+         : p < 0.90f ? 0.59f : p < 0.95f ? 0.66f : p < 0.99f ? 0.79f : 0.96f;
 }
 
 /// Whether draft j stays in the window: prod_{i <= j} acc(probs[i]) >= th.
-DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
+DRAFT_CUM_HD inline bool draft_keep(DraftCumTable t, const float* probs, int j, float th) {
     float c = 1.0f;
-    for (int i = 0; i <= j; ++i) c = c * draft_cum_acc(probs[i]);
+    for (int i = 0; i <= j; ++i) c = c * draft_cum_acc(t, probs[i]);
     return c >= th;
 }
 
@@ -52,17 +68,20 @@ inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale() * (flo
 /// observed and expected accepted counts decay per window; the ratio sets the threshold along a linear ramp.  The
 /// window's value is fixed before its drafts are made and shared by the host rule and the device graph.
 struct DraftCumAdapt {
+    DraftCumTable table;             ///< the drafter's bins
     float base = draft_cum_base();   ///< the threshold while nothing is known
     double obs = 0.0, exp = 0.0;
     float cur = base;
 
+    explicit DraftCumAdapt(DraftCumTable t) : table(t) {}
     float th() const { return cur; }
+    bool keep(const float* probs, int j) const { return draft_keep(table, probs, j, cur); }
 
     /// One verified window of the MTP chain: `n` drafts were offered with probabilities probs[0..n), `acc` accepted.
     void observe(const float* probs, int n, int acc) {
         if (n <= 0) return;
         double c = 1.0, e = 0.0;
-        for (int j = 0; j < n; ++j) { c *= (double) draft_cum_acc(probs[j]); e += c; }
+        for (int j = 0; j < n; ++j) { c *= (double) draft_cum_acc(table, probs[j]); e += c; }
         observe_expected(e, acc);
     }
     /// A window in which `e` drafts were expected accepted and `acc` were.
@@ -93,14 +112,17 @@ struct DraftRule {
 constexpr int kDraftRuleWords = (int) (sizeof(DraftRule) / 4);
 
 DRAFT_CUM_HD inline float draft_rule_chance(float hist, float p) {
-    const float pc = p < 0.01f ? 0.01f : p > 0.99f ? 0.99f : p;
-    const float x = 0.35f * logf(hist / (1.0f - hist)) + 0.65f * logf(pc / (1.0f - pc));
+    const float hc = !(hist >= 0.02f) ? 0.02f : hist > 0.98f ? 0.98f : hist;
+    const float pc = !(p >= 0.01f) ? 0.01f : p > 0.99f ? 0.99f : p;
+    const float x = 0.35f * logf(hc / (1.0f - hc)) + 0.65f * logf(pc / (1.0f - pc));
     return 1.0f / (1.0f + expf(-x));
 }
 
 /// Whether draft j stays: probs[0..j] are the drafts' own probabilities.
 DRAFT_CUM_HD inline bool draft_rule_keep(const float* probs, int j, const DraftRule& r) {
-    if (j + 2 > kDraftRuleMax + 1) return false;
+    if (!(r.on > 0.5f) || j < 0 || j >= kDraftRuleMax) return false;
+    const float current = r.cost[j + 1], next = r.cost[j + 2];
+    if (!(current > 0.0f && current <= FLT_MAX && next > 0.0f && next <= FLT_MAX)) return false;
     float c = 1.0f, e = 1.0f;
     for (int i = 0; i < j; ++i) {
         c = c * draft_rule_chance(r.hist[i], probs[i]);
@@ -132,8 +154,13 @@ struct DraftRuleAdapt {
             accepts[j] += j < accepted ? 1.0f : 0.0f;
         }
     }
+    /// Clears per-sequence acceptance history while keeping learned round-time estimates.
+    void reset_sequence() {
+        for (int j = 0; j < kDraftRuleMax; ++j) { attempts[j] = 0.0f; accepts[j] = 0.0f; }
+        top1 = -1.0f;
+    }
     void observe_ms(int t, double round_ms) {
-        if (t < 0 || t > kDraftRuleMax + 1 || !(round_ms > 0.0)) return;   // t 0: a round that made no drafts
+        if (t < 0 || t > kDraftRuleMax + 1 || !std::isfinite(round_ms) || !(round_ms > 0.0)) return;   // t 0: a round that made no drafts
         if (warm[t] < 2) { ++warm[t]; return; }   // a size's first rounds capture its graphs
         constexpr double kA = 0.1, kDecay = 0.995;
         for (int k = 0; k <= kDraftRuleMax + 1; ++k) n[k] *= kDecay;   // sizes not taken lately weigh less
@@ -175,10 +202,13 @@ struct DraftRuleAdapt {
     /// Whether a window without drafts pays best before any draft is made: the survival by depth alone (no draft's
     /// own probability yet), against the measured round times, up to `cap` rows.
     static bool skip_drafts(const DraftRule& r, int cap) {
+        if (!(r.on > 0.5f) || !std::isfinite(r.cost[0]) || !(r.cost[0] > 0.0f)) return false;
         double c = 1.0, e = 1.0;
         const double one = 1.0 / r.cost[0];
         for (int t = 2; t <= cap && t <= kDraftRuleMax + 1; ++t) {
-            c *= r.hist[t - 2];
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) return false;
+            const float h = !(r.hist[t - 2] >= 0.02f) ? 0.02f : r.hist[t - 2] > 0.98f ? 0.98f : r.hist[t - 2];
+            c *= h;
             e += c;
             if (e / r.cost[t] > one) return false;
         }
@@ -186,9 +216,11 @@ struct DraftRuleAdapt {
     }
     /// The window (1 + up to n drafts) with the most expected tokens per ms.
     static int window(const DraftRule& r, const float* probs, int n, int cap) {
+        if (!(r.on > 0.5f) || !std::isfinite(r.cost[1]) || !(r.cost[1] > 0.0f)) return 1;
         double c = 1.0, e = 1.0, best = 1.0 / r.cost[1];
         int best_t = 1;
         for (int t = 2; t <= n + 1 && t <= cap && t <= kDraftRuleMax + 1; ++t) {
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) break;
             c *= draft_rule_chance(r.hist[t - 2], probs[t - 2]);
             e += c;
             if (e / r.cost[t] > best) { best = e / r.cost[t]; best_t = t; }

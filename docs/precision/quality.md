@@ -37,7 +37,8 @@ Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-nex
 ## Greedy identity
 
 Pin the placement first, or experts moving between the CPU pool and the GPUs will round differently: `--adapt-swaps 0 --peer-adapt-swaps 0`,
-a fixed `--expert-cache N`, and a fixed peer tier.
+a fixed `--expert-cache N`, and a fixed peer tier. On Flash-Next the pinned setting also returns the prompt's expert-cache loan
+before the next decode window.
 
 Forced-window identity (the same window width must give the same rows):
 
@@ -68,6 +69,10 @@ A row's bits do not depend on its slot, its place in the window or the window's 
 is the prompt read: a solo request reads a part of up to `--short-read` tokens through decode windows, a slot reads it
 batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
 with `--short-read 0`.
+
+`--prompt-cache-every` adds stops inside a long message, and where a read is cut decides how it rounds. A read resumed at a stop
+gives the same rows as a fresh read with the same stops, not always the rows of one read whole; which stops a read gets depends on
+what was cached before it. Its measured cost: [Qwen4-35B-A3B](qwen4-35b-a3b.md#checkpoints-inside-a-message---prompt-cache-every).
 
 ## Wikitext KLD
 
